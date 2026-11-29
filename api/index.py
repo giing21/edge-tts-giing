@@ -2,10 +2,23 @@ import base64
 import io
 import os
 import wave
+from urllib.parse import parse_qs
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
+
+class PathFixMiddleware:
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/index"):
+            qs = parse_qs(scope.get("query_string", b"").decode("utf-8", "ignore"))
+            p = qs.get("p", [""])[0].lstrip("/")
+            scope = dict(scope)
+            scope["path"] = "/" + p
+        await self.asgi_app(scope, receive, send)
 
 app = FastAPI()
 app.add_middleware(
@@ -14,6 +27,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(PathFixMiddleware)
 
 class EdgeReq(BaseModel):
     text: str
@@ -99,4 +113,3 @@ async def gemini_synth(req: GeminiReq):
         wf.setframerate(24000)
         wf.writeframes(pcm)
     return Response(content=wav_io.getvalue(), media_type="audio/wav")
-  
