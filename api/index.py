@@ -1,0 +1,102 @@
+import base64
+import io
+import os
+import wave
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+class EdgeReq(BaseModel):
+    text: str
+    voice: str = "id-ID-ArdiNeural"
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+class GeminiReq(BaseModel):
+    text: str
+    voice: str = "Kore"
+    style: str = "natural human speaker"
+    lang: str = "Indonesia"
+
+def clamp_unit(val: str, unit: str, lo: int, hi: int) -> str:
+    try:
+        num = int(float(val.replace(unit, "").replace("+", "").strip()))
+    except Exception:
+        num = 0
+    num = max(lo, min(hi, num))
+    return f"+{num}{unit}" if num >= 0 else f"{num}{unit}"
+
+@app.get("/")
+@app.get("/health")
+async def health():
+    edge_ok = True
+    err = None
+    try:
+        import edge_tts  # noqa: F401
+    except Exception as e:
+        edge_ok = False
+        err = str(e)
+    return {
+        "status": "ok",
+        "edge": edge_ok,
+        "error": err,
+        "gemini_ready": bool(os.environ.get("GEMINI_API_KEY")),
+    }
+
+@app.post("/tts")
+async def edge_synth(req: EdgeReq):
+    import edge_tts
+    txt = req.text.strip()
+    if not txt:
+        raise HTTPException(status_code=400, detail="Teks kosong")
+    r = clamp_unit(req.rate, "%", -45, 80)
+    p = clamp_unit(req.pitch, "Hz", -40, 40)
+    comm = edge_tts.Communicate(txt[:1800], req.voice, rate=r, pitch=p)
+    buf = bytearray()
+    async for msg in comm.stream():
+        if msg["type"] == "audio":
+            buf.extend(msg["data"])
+    if not buf:
+        raise HTTPException(status_code=502, detail="Audio kosong")
+    return Response(content=bytes(buf), media_type="audio/mpeg")
+
+@app.post("/gemini")
+async def gemini_synth(req: GeminiReq):
+    import httpx
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="GEMINI_API_KEY belum diset")
+    prompt = f"Speak in {req.lang} with a {req.style} tone. Natural human cadence: {req.text[:1500]}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": req.voice or "Kore"}}
+            },
+        },
+    }
+    async with httpx.AsyncClient(timeout=45) as client:
+        res = await client.post(url, json=payload)
+    if res.status_code != 200:
+        raise HTTPException(status_code=res.status_code, detail="Gagal Gemini TTS")
+    b64 = res.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+    pcm = base64.b64decode(b64)
+    wav_io = io.BytesIO()
+    with wave.open(wav_io, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm)
+    return Response(content=wav_io.getvalue(), media_type="audio/wav")
+  
