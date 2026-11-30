@@ -157,11 +157,28 @@ async def gemini_synth(req: GeminiReq, request: Request):
             },
         },
     }
-    async with httpx.AsyncClient(timeout=45) as client:
-        res = await client.post(url, json=payload)
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            res = await client.post(url, json=payload)
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Server Gemini lambat merespons")
     if res.status_code != 200:
         raise HTTPException(status_code=res.status_code, detail="Gagal Gemini TTS")
-    b64 = res.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+    b64 = None
+    try:
+        data = res.json()
+        for cand in data.get("candidates") or []:
+            for part in (cand.get("content") or {}).get("parts") or []:
+                inl = part.get("inlineData") or {}
+                if inl.get("data"):
+                    b64 = inl["data"]
+                    break
+            if b64:
+                break
+    except Exception:
+        b64 = None
+    if not b64:
+        raise HTTPException(status_code=502, detail="Audio Gemini kosong atau terblokir filter keamanan")
     pcm = base64.b64decode(b64)
     wav_io = io.BytesIO()
     with wave.open(wav_io, "wb") as wf:
