@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import os
@@ -44,7 +45,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Giing-Key"],max_age=86400,
+    allow_headers=["Content-Type", "X-Giing-Key"],
+    max_age=86400,
 )
 app.add_middleware(PathFixMiddleware)
 
@@ -89,6 +91,15 @@ def clamp_unit(val: str, unit: str, lo: int, hi: int) -> str:
     num = max(lo, min(hi, num))
     return f"+{num}{unit}" if num >= 0 else f"{num}{unit}"
 
+async def _stream_edge(txt: str, voice: str, rate: str, pitch: str) -> bytes:
+    import edge_tts
+    comm = edge_tts.Communicate(txt, voice, rate=rate, pitch=pitch)
+    buf = bytearray()
+    async for msg in comm.stream():
+        if msg["type"] == "audio":
+            buf.extend(msg["data"])
+    return bytes(buf)
+
 @app.get("/")
 @app.get("/health")
 async def health():
@@ -111,7 +122,6 @@ async def health():
 @app.post("/tts")
 async def edge_synth(req: EdgeReq, request: Request):
     guard(request)
-    import edge_tts
     txt = req.text.strip()
     if not txt:
         raise HTTPException(status_code=400, detail="Teks kosong")
@@ -119,14 +129,13 @@ async def edge_synth(req: EdgeReq, request: Request):
         raise HTTPException(status_code=400, detail="Voice tidak valid")
     r = clamp_unit(req.rate, "%", -45, 80)
     p = clamp_unit(req.pitch, "Hz", -40, 40)
-    comm = edge_tts.Communicate(txt[:1800], req.voice, rate=r, pitch=p)
-    buf = bytearray()
-    async for msg in comm.stream():
-        if msg["type"] == "audio":
-            buf.extend(msg["data"])
-    if not buf:
+    try:
+        audio = await asyncio.wait_for(_stream_edge(txt[:1800], req.voice, r, p), timeout=25.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Server Microsoft lambat merespons")
+    if not audio:
         raise HTTPException(status_code=502, detail="Audio kosong")
-    return Response(content=bytes(buf), media_type="audio/mpeg")
+    return Response(content=audio, media_type="audio/mpeg")
 
 @app.post("/gemini")
 async def gemini_synth(req: GeminiReq, request: Request):
