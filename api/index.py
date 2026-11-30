@@ -44,7 +44,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Giing-Key"],
+    allow_headers=["Content-Type", "X-Giing-Key"],max_age=86400,
 )
 app.add_middleware(PathFixMiddleware)
 
