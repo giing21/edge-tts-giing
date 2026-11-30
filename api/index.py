@@ -1,6 +1,7 @@
 import base64
 import io
 import os
+import re
 import time
 import wave
 from collections import defaultdict
@@ -18,8 +19,12 @@ ALLOWED_ORIGINS = [
     "https://edge-tts-giing.vercel.app",
 ]
 
-RATE_LIMIT = 35
+APP_TOKEN = os.environ.get("GIING_APP_TOKEN", "giing-v3-hd-9x4k")
+VOICE_RE = re.compile(r"^[a-zA-Z0-9_-]{2,40}$")
+RATE_LIMIT = 40
 RATE_WINDOW = 60.0
+BURST_LIMIT = 8
+BURST_WINDOW = 5.0
 _hits = defaultdict(list)
 
 class PathFixMiddleware:
@@ -39,7 +44,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-Giing-Key"],
 )
 app.add_middleware(PathFixMiddleware)
 
@@ -57,13 +62,20 @@ class GeminiReq(BaseModel):
 
 def guard(request: Request):
     origin = (request.headers.get("origin") or "").rstrip("/")
-    if origin and origin not in ALLOWED_ORIGINS:
-        raise HTTPException(status_code=403, detail="Origin tidak diizinkan")
+    referer = (request.headers.get("referer") or "").strip()
+    token = (request.headers.get("x-giing-key") or "").strip()
+    origin_ok = origin in ALLOWED_ORIGINS
+    ref_ok = any(referer.startswith(o) for o in ALLOWED_ORIGINS)
+    if not (origin_ok or ref_ok) or token != APP_TOKEN:
+        raise HTTPException(status_code=403, detail="Akses ditolak")
     ip = (request.headers.get("x-forwarded-for") or "local").split(",")[0].strip()
     now = time.monotonic()
     recent = [t for t in _hits[ip] if now - t < RATE_WINDOW]
+    burst = [t for t in recent if now - t < BURST_WINDOW]
+    if len(burst) >= BURST_LIMIT:
+        raise HTTPException(status_code=429, detail="Terlalu cepat, jeda beberapa detik")
     if len(recent) >= RATE_LIMIT:
-        raise HTTPException(status_code=429, detail="Terlalu banyak permintaan, tunggu 1 menit")
+        raise HTTPException(status_code=429, detail="Batas permintaan tercapai, tunggu 1 menit")
     recent.append(now)
     _hits[ip] = recent
     if len(_hits) > 400:
@@ -91,6 +103,7 @@ async def health():
         "status": "ok",
         "edge": edge_ok,
         "secure": True,
+        "hardened": True,
         "error": err,
         "gemini_ready": bool(os.environ.get("GEMINI_API_KEY")),
     }
@@ -102,6 +115,8 @@ async def edge_synth(req: EdgeReq, request: Request):
     txt = req.text.strip()
     if not txt:
         raise HTTPException(status_code=400, detail="Teks kosong")
+    if not VOICE_RE.match(req.voice):
+        raise HTTPException(status_code=400, detail="Voice tidak valid")
     r = clamp_unit(req.rate, "%", -45, 80)
     p = clamp_unit(req.pitch, "Hz", -40, 40)
     comm = edge_tts.Communicate(txt[:1800], req.voice, rate=r, pitch=p)
@@ -120,6 +135,8 @@ async def gemini_synth(req: GeminiReq, request: Request):
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise HTTPException(status_code=400, detail="GEMINI_API_KEY belum diset")
+    if not VOICE_RE.match(req.voice or "Kore"):
+        raise HTTPException(status_code=400, detail="Voice tidak valid")
     prompt = f"Speak in {req.lang} with a {req.style} tone. Natural human cadence: {req.text[:1500]}"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={key}"
     payload = {
