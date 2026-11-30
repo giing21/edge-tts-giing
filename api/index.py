@@ -1,12 +1,26 @@
 import base64
 import io
 import os
+import time
 import wave
+from collections import defaultdict
 from urllib.parse import parse_qs
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
+
+ALLOWED_ORIGINS = [
+    "https://giing.mobie.in",
+    "http://giing.mobie.in",
+    "https://www.giing.mobie.in",
+    "http://www.giing.mobie.in",
+    "https://edge-tts-giing.vercel.app",
+]
+
+RATE_LIMIT = 35
+RATE_WINDOW = 60.0
+_hits = defaultdict(list)
 
 class PathFixMiddleware:
     def __init__(self, asgi_app):
@@ -23,9 +37,9 @@ class PathFixMiddleware:
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 app.add_middleware(PathFixMiddleware)
 
@@ -40,6 +54,20 @@ class GeminiReq(BaseModel):
     voice: str = "Kore"
     style: str = "natural human speaker"
     lang: str = "Indonesia"
+
+def guard(request: Request):
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    if origin and origin not in ALLOWED_ORIGINS:
+        raise HTTPException(status_code=403, detail="Origin tidak diizinkan")
+    ip = (request.headers.get("x-forwarded-for") or "local").split(",")[0].strip()
+    now = time.monotonic()
+    recent = [t for t in _hits[ip] if now - t < RATE_WINDOW]
+    if len(recent) >= RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Terlalu banyak permintaan, tunggu 1 menit")
+    recent.append(now)
+    _hits[ip] = recent
+    if len(_hits) > 400:
+        _hits.clear()
 
 def clamp_unit(val: str, unit: str, lo: int, hi: int) -> str:
     try:
@@ -62,12 +90,14 @@ async def health():
     return {
         "status": "ok",
         "edge": edge_ok,
+        "secure": True,
         "error": err,
         "gemini_ready": bool(os.environ.get("GEMINI_API_KEY")),
     }
 
 @app.post("/tts")
-async def edge_synth(req: EdgeReq):
+async def edge_synth(req: EdgeReq, request: Request):
+    guard(request)
     import edge_tts
     txt = req.text.strip()
     if not txt:
@@ -84,7 +114,8 @@ async def edge_synth(req: EdgeReq):
     return Response(content=bytes(buf), media_type="audio/mpeg")
 
 @app.post("/gemini")
-async def gemini_synth(req: GeminiReq):
+async def gemini_synth(req: GeminiReq, request: Request):
+    guard(request)
     import httpx
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
